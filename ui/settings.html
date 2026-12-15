@@ -383,35 +383,133 @@
             font-weight: 600;
         }
 
-        /* 独立未读弹跳物理动效系统 */
+        /* ============================================================
+           预览卡片未读特效（GPU 合成器友好版，与主窗口小组件同步）
+           - 仅动画 transform / opacity（及 conic 描边角度），不再动画
+             box-shadow / border-color；
+           - 动画限时播放，播完自动收敛为静态未读描边高亮。
+           ============================================================ */
         :root {
             --bounce-amp: -6px;
             --bounce-amp-sub: -2.5px;
             --bounce-amp-micro: -1px;
         }
 
+        /* 未读描边环公共层：::after 用 mask 镂空内部，只保留 1.5px 圆角描边环 */
+        .unread-preview-card[class*="unread-effect-"]::after {
+            content: '';
+            position: absolute;
+            inset: -1px;
+            padding: 1.5px;
+            border-radius: inherit;
+            box-sizing: border-box;
+            pointer-events: none;
+            opacity: 0.85;
+            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            -webkit-mask-composite: xor;
+            mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            mask-composite: exclude;
+        }
+
+        /* 1. 极光霓虹流光 */
+        .unread-preview-card.unread-effect-aurora::after {
+            background: conic-gradient(from 0deg, #6366f1, #10b981, #f59e0b, #ec4899, #6366f1);
+            animation: unreadAuroraFade 1.8s ease-in-out infinite;
+        }
+
+        @keyframes unreadAuroraFade {
+            0%, 100% { opacity: 0.45; }
+            50% { opacity: 1; }
+        }
+
+        /* 2. 呼吸脉动光晕 */
+        .unread-preview-card.unread-effect-pulse::after {
+            background: linear-gradient(135deg, #6366f1, #818cf8, #6366f1);
+            animation: unreadPulseFade 1.4s ease-in-out infinite;
+        }
+
+        @keyframes unreadPulseFade {
+            0%, 100% { opacity: 0.4; }
+            50% { opacity: 1; }
+        }
+
+        /* 3. 科技信标高亮 */
+        .unread-preview-card.unread-effect-beacon::after {
+            background: linear-gradient(90deg, #3b82f6, #60a5fa, #3b82f6);
+            animation: unreadBeaconFade 1.1s ease-in-out infinite;
+        }
+
+        @keyframes unreadBeaconFade {
+            0%, 100% { opacity: 0.35; }
+            45%, 55% { opacity: 1; }
+        }
+
+        /* 4. 水波微澜涟漪 */
+        .unread-preview-card.unread-effect-ripple::after {
+            background: linear-gradient(90deg, #10b981, #34d399, #10b981);
+            animation: unreadRipplePulse 1.6s ease-out infinite;
+        }
+
+        @keyframes unreadRipplePulse {
+            0% { opacity: 0.35; transform: scale(1); }
+            60% { opacity: 1; transform: scale(1.035); }
+            100% { opacity: 0.85; transform: scale(1); }
+        }
+
+        /* 5. 跑马灯炫彩边框：独立流光层 + 纯 transform 平移（与主窗口小组件同步） */
+        .unread-preview-card.unread-effect-border_stream::after {
+            display: none;
+        }
+
+        .unread-flow-border {
+            display: none;
+        }
+
+        .unread-preview-card.unread-effect-border_stream .unread-flow-border {
+            display: block;
+            position: absolute;
+            inset: -1px;
+            padding: 1.5px;
+            border-radius: inherit;
+            box-sizing: border-box;
+            overflow: hidden;
+            pointer-events: none;
+            background: conic-gradient(rgba(236, 72, 153, 0.45), rgba(59, 130, 246, 0.45),
+                rgba(16, 185, 129, 0.45), rgba(245, 158, 11, 0.45), rgba(236, 72, 153, 0.45));
+            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            -webkit-mask-composite: xor;
+            mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            mask-composite: exclude;
+        }
+
+        .unread-flow-border > i {
+            display: block;
+            position: absolute;
+            top: -50%;
+            left: -125%;
+            width: 250%;
+            height: 200%;
+            background: repeating-linear-gradient(115deg,
+                rgba(236, 72, 153, 0) 0%,
+                rgba(236, 72, 153, 0) 14%,
+                #ec4899 22%,
+                #3b82f6 28%,
+                #10b981 34%,
+                #f59e0b 40%,
+                rgba(245, 158, 11, 0) 48%,
+                rgba(245, 158, 11, 0) 60%);
+            will-change: transform;
+            animation: unreadBorderSweep 3.5s linear infinite;
+        }
+
+        @keyframes unreadBorderSweep {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(100%); }
+        }
+
+        /* 独立未读弹跳物理动效（仅 transform，纯合成器） */
         .unread-bounce-active {
             animation: unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-aurora {
-            animation: unreadAurora 3s ease-in-out infinite alternate, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-pulse {
-            animation: unreadPulse 2s ease-in-out infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-beacon {
-            animation: unreadBeacon 2.4s ease-in-out infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-ripple {
-            animation: unreadRipple 1.8s cubic-bezier(0, 0.2, 0.8, 1) infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-border_stream {
-            animation: unreadBorderStream 3.5s linear infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
         }
 
         @keyframes unreadSpringBounce {
@@ -438,113 +536,12 @@
             }
         }
 
-        /* 5 种新消息视觉特效定义 (与主窗口小组件同步) */
-        .unread-effect-aurora {
-            animation: unreadAurora 3s ease-in-out infinite alternate !important;
-            border-color: rgba(99, 102, 241, 0.6) !important;
-        }
-
-        @keyframes unreadAurora {
-            0% {
-                box-shadow: 0 0 14px rgba(99, 102, 241, 0.5), 0 0 26px rgba(236, 72, 153, 0.25);
-                border-color: rgba(99, 102, 241, 0.75);
-            }
-            50% {
-                box-shadow: 0 0 18px rgba(16, 185, 129, 0.5), 0 0 30px rgba(59, 130, 246, 0.3);
-                border-color: rgba(16, 185, 129, 0.8);
-            }
-            100% {
-                box-shadow: 0 0 16px rgba(245, 158, 11, 0.45), 0 0 28px rgba(168, 85, 247, 0.28);
-                border-color: rgba(245, 158, 11, 0.75);
-            }
-        }
-
-        .unread-effect-pulse {
-            animation: unreadPulse 2s ease-in-out infinite !important;
-        }
-
-        @keyframes unreadPulse {
-            0%, 100% {
-                box-shadow: 0 0 4px rgba(59, 130, 246, 0.15);
-                border-color: rgba(59, 130, 246, 0.3);
-                transform: scale(1);
-            }
-            50% {
-                box-shadow: 0 0 18px 3px rgba(59, 130, 246, 0.6);
-                border-color: rgba(59, 130, 246, 0.9);
-                transform: scale(1.012);
-            }
-        }
-
-        .unread-effect-beacon {
-            animation: unreadBeacon 2.4s ease-in-out infinite !important;
-        }
-
-        @keyframes unreadBeacon {
-            0%, 100% {
-                box-shadow: 0 0 4px rgba(245, 158, 11, 0.15);
-                border-color: rgba(245, 158, 11, 0.3);
-            }
-            14% {
-                box-shadow: 0 0 22px 3px rgba(245, 158, 11, 0.8);
-                border-color: rgba(245, 158, 11, 0.95);
-            }
-            26% {
-                box-shadow: 0 0 6px rgba(245, 158, 11, 0.25);
-            }
-            40% {
-                box-shadow: 0 0 22px 3px rgba(245, 158, 11, 0.8);
-                border-color: rgba(245, 158, 11, 0.95);
-            }
-            54%, 100% {
-                box-shadow: 0 0 4px rgba(245, 158, 11, 0.15);
-                border-color: rgba(245, 158, 11, 0.3);
-            }
-        }
-
-        .unread-effect-ripple {
-            animation: unreadRipple 1.8s cubic-bezier(0, 0.2, 0.8, 1) infinite !important;
-        }
-
-        @keyframes unreadRipple {
-            0% {
-                box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-                border-color: rgba(16, 185, 129, 0.85);
-            }
-            70% {
-                box-shadow: 0 0 0 12px rgba(16, 185, 129, 0);
-                border-color: rgba(16, 185, 129, 0.35);
-            }
-            100% {
-                box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
-                border-color: rgba(16, 185, 129, 0.35);
-            }
-        }
-
-        .unread-effect-border_stream {
-            animation: unreadBorderStream 3.5s linear infinite !important;
-        }
-
-        @keyframes unreadBorderStream {
-            0% {
-                box-shadow: -6px -4px 14px rgba(236, 72, 153, 0.5), 6px 4px 14px rgba(59, 130, 246, 0.4);
-                border-color: rgba(236, 72, 153, 0.8);
-            }
-            25% {
-                box-shadow: 6px -4px 14px rgba(16, 185, 129, 0.5), -6px 4px 14px rgba(245, 158, 11, 0.4);
-                border-color: rgba(16, 185, 129, 0.8);
-            }
-            50% {
-                box-shadow: 6px 4px 14px rgba(59, 130, 246, 0.5), -6px -4px 14px rgba(236, 72, 153, 0.4);
-                border-color: rgba(59, 130, 246, 0.8);
-            }
-            75% {
-                box-shadow: -6px 4px 14px rgba(245, 158, 11, 0.5), 6px -4px 14px rgba(16, 185, 129, 0.4);
-                border-color: rgba(245, 158, 11, 0.8);
-            }
-            100% {
-                box-shadow: -6px -4px 14px rgba(236, 72, 153, 0.5), 6px 4px 14px rgba(59, 130, 246, 0.4);
-                border-color: rgba(236, 72, 153, 0.8);
+        /* 系统开启「减弱动态效果」时：不播放动画，仅保留静态未读描边 */
+        @media (prefers-reduced-motion: reduce) {
+            .unread-bounce-active,
+            .unread-preview-card[class*="unread-effect-"]::after,
+            .unread-flow-border > i {
+                animation: none !important;
             }
         }
 
@@ -555,6 +552,21 @@
             border-color: var(--border) !important;
             transform: none !important;
             transition: all 0.35s cubic-bezier(0.4, 0, 0.2, 1) !important;
+        }
+
+        .unread-marked-read::after {
+            animation: none !important;
+            opacity: 0 !important;
+            transition: opacity 0.35s ease !important;
+        }
+
+        .unread-marked-read .unread-flow-border {
+            opacity: 0 !important;
+            transition: opacity 0.35s ease !important;
+        }
+
+        .unread-marked-read .unread-flow-border > i {
+            animation: none !important;
         }
     </style>
 </head>
@@ -703,6 +715,7 @@
             <div style="margin-top: 14px;">
                 <div style="font-size: 12px; font-weight: 500; color: var(--text-secondary); margin-bottom: 6px;" data-i18n="previewEffect">即时预览 (移入鼠标体验已阅)</div>
                 <div id="unreadEffectPreviewCard" class="unread-preview-card unread-effect-aurora" onmouseenter="previewCardHovered(this)">
+                    <span class="unread-flow-border" aria-hidden="true"><i></i></span>
                     <div class="unread-preview-priority-bar"></div>
                     <div style="flex: 1; min-width: 0;">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
@@ -1231,6 +1244,9 @@
             }
         }
 
+        // 预览卡片已阅淡出计时器：切换特效时必须取消，否则会把新特效类清掉导致"一点就消失"
+        let previewReadTimer = null;
+
         // 应用特效到预览卡片
         function applyPreviewEffect(effect) {
             const card = document.getElementById('unreadEffectPreviewCard');
@@ -1238,7 +1254,13 @@
             const selectEl = document.getElementById('unreadEffect');
             const eff = effect || (selectEl ? selectEl.value : 'aurora');
 
-            // 清理旧特效类
+            // 取消上一次鼠标移入触发的已阅淡出计时器，避免把刚切换的新特效类清掉
+            if (previewReadTimer) {
+                clearTimeout(previewReadTimer);
+                previewReadTimer = null;
+            }
+
+            // 清理旧特效类（含已阅态）
             const effectClasses = [
                 'unread-effect-aurora',
                 'unread-effect-pulse',
@@ -1249,6 +1271,8 @@
                 'unread-marked-read'
             ];
             card.classList.remove(...effectClasses);
+            // 强制一次样式重排：确保切换（甚至重复应用）后动画立即重新播放
+            void card.offsetWidth;
 
             if (eff && eff !== 'none') {
                 card.classList.add(`unread-effect-${eff}`);
@@ -1265,7 +1289,9 @@
 
             // 触发平滑已阅淡出
             el.classList.add('unread-marked-read');
-            setTimeout(() => {
+            if (previewReadTimer) clearTimeout(previewReadTimer);
+            previewReadTimer = setTimeout(() => {
+                previewReadTimer = null;
                 const effectClasses = [
                     'unread-effect-aurora',
                     'unread-effect-pulse',
@@ -1281,6 +1307,10 @@
         // 重置预览卡片特效
         function resetPreviewEffect() {
             const card = document.getElementById('unreadEffectPreviewCard');
+            if (previewReadTimer) {
+                clearTimeout(previewReadTimer);
+                previewReadTimer = null;
+            }
             if (card) card.classList.remove('unread-marked-read');
             applyPreviewEffect();
         }

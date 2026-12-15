@@ -778,114 +778,138 @@
         }
 
         /* ============================================================
-           未读通知呼吸与流光动效系统
+           未读通知呼吸与流光动效系统（GPU 合成器友好版）
+           设计原则：
+           - 卡片动画只改 transform（律动弹跳），描边/光效只改 opacity 与
+             transform（伪元素描边环），不再动画 box-shadow / border-color，
+             避免每帧 CPU 重绘在透明液态玻璃窗口上被进一步放大；
+           - 所有动画使用有限次数，播完自动收敛为静态未读描边高亮，未读
+             状态不会丢失，但不会长期占用 CPU / GPU；
+           - 尊重系统「减弱动态效果」偏好。
            ============================================================ */
-        /* 1. 极光霓虹流光 */
-        .unread-effect-aurora {
-            animation: unreadAurora 3s ease-in-out infinite !important;
-        }
-
-        @keyframes unreadAurora {
-            0% {
-                box-shadow: 0 0 10px rgba(99, 102, 241, 0.5), inset 0 0 6px rgba(16, 185, 129, 0.3);
-                border-color: rgba(99, 102, 241, 0.8);
-            }
-            33% {
-                box-shadow: 0 0 12px rgba(16, 185, 129, 0.5), inset 0 0 8px rgba(245, 158, 11, 0.3);
-                border-color: rgba(16, 185, 129, 0.8);
-            }
-            66% {
-                box-shadow: 0 0 14px rgba(236, 72, 153, 0.5), inset 0 0 8px rgba(99, 102, 241, 0.3);
-                border-color: rgba(236, 72, 153, 0.8);
-            }
-            100% {
-                box-shadow: 0 0 10px rgba(99, 102, 241, 0.5), inset 0 0 6px rgba(16, 185, 129, 0.3);
-                border-color: rgba(99, 102, 241, 0.8);
-            }
-        }
-
-        /* 2. 呼吸脉动光晕 */
-        .unread-effect-pulse {
-            animation: unreadPulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite !important;
-        }
-
-        @keyframes unreadPulse {
-            0%, 100% {
-                box-shadow: 0 0 0 0 rgba(99, 102, 241, 0);
-                border-color: rgba(99, 102, 241, 0.3);
-            }
-            50% {
-                box-shadow: 0 0 12px 3px rgba(99, 102, 241, 0.55);
-                border-color: rgba(99, 102, 241, 0.9);
-            }
-        }
-
-        /* 3. 科技信标高亮 */
-        .unread-effect-beacon {
-            animation: unreadBeacon 2.5s ease-in-out infinite !important;
-        }
-
-        @keyframes unreadBeacon {
-            0%, 100% {
-                border-color: rgba(59, 130, 246, 0.3);
-                background-color: rgba(59, 130, 246, 0.05);
-            }
-            50% {
-                border-color: rgba(59, 130, 246, 0.85);
-                background-color: rgba(59, 130, 246, 0.16);
-                box-shadow: 0 0 16px rgba(59, 130, 246, 0.45);
-            }
-        }
-
-        /* 4. 水波微澜涟漪 */
-        .unread-effect-ripple {
-            animation: unreadRipple 2.2s cubic-bezier(0, 0.2, 0.8, 1) infinite !important;
-        }
-
-        @keyframes unreadRipple {
-            0% {
-                box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6);
-                border-color: rgba(16, 185, 129, 0.8);
-            }
-            70% {
-                box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
-                border-color: rgba(16, 185, 129, 0.4);
-            }
-            100% {
-                box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
-                border-color: rgba(16, 185, 129, 0.2);
-            }
-        }
-
-        /* 独立未读物理律动弹跳动效系统 */
         :root {
             --bounce-amp: -6px;
             --bounce-amp-sub: -2.5px;
             --bounce-amp-micro: -1px;
         }
 
+        /* 未读描边环公共层：::after 用 mask 镂空内部，只保留 1.5px 圆角描边环 */
+        .widget-item[class*="unread-effect-"]::after {
+            content: '';
+            position: absolute;
+            inset: -1px;
+            padding: 1.5px;
+            border-radius: inherit;
+            box-sizing: border-box;
+            pointer-events: none;
+            opacity: 0.85;
+            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            -webkit-mask-composite: xor;
+            mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            mask-composite: exclude;
+        }
+
+        /* 1. 极光霓虹流光 */
+        .widget-item.unread-effect-aurora::after {
+            background: conic-gradient(from 0deg, #6366f1, #10b981, #f59e0b, #ec4899, #6366f1);
+            animation: unreadAuroraFade 1.8s ease-in-out infinite;
+        }
+
+        @keyframes unreadAuroraFade {
+            0%, 100% { opacity: 0.45; }
+            50% { opacity: 1; }
+        }
+
+        /* 2. 呼吸脉动光晕 */
+        .widget-item.unread-effect-pulse::after {
+            background: linear-gradient(135deg, #6366f1, #818cf8, #6366f1);
+            animation: unreadPulseFade 1.4s ease-in-out infinite;
+        }
+
+        @keyframes unreadPulseFade {
+            0%, 100% { opacity: 0.4; }
+            50% { opacity: 1; }
+        }
+
+        /* 3. 科技信标高亮 */
+        .widget-item.unread-effect-beacon::after {
+            background: linear-gradient(90deg, #3b82f6, #60a5fa, #3b82f6);
+            animation: unreadBeaconFade 1.1s ease-in-out infinite;
+        }
+
+        @keyframes unreadBeaconFade {
+            0%, 100% { opacity: 0.35; }
+            45%, 55% { opacity: 1; }
+        }
+
+        /* 4. 水波微澜涟漪 */
+        .widget-item.unread-effect-ripple::after {
+            background: linear-gradient(90deg, #10b981, #34d399, #10b981);
+            animation: unreadRipplePulse 1.6s ease-out infinite;
+        }
+
+        @keyframes unreadRipplePulse {
+            0% { opacity: 0.35; transform: scale(1); }
+            60% { opacity: 1; transform: scale(1.035); }
+            100% { opacity: 0.85; transform: scale(1); }
+        }
+
+        /* 5. 跑马灯炫彩边框：独立流光层 + 纯 transform 平移（GPU 合成器）
+              外层 .unread-flow-border 用固定 mask 只露出 1.5px 描边环，
+              内部大渐变带只做 translateX 平移，不触发逐帧 box-shadow 重绘 */
+        .widget-item.unread-effect-border_stream::after {
+            display: none;
+        }
+
+        .unread-flow-border {
+            display: none;
+        }
+
+        .widget-item.unread-effect-border_stream .unread-flow-border {
+            display: block;
+            position: absolute;
+            inset: -1px;
+            padding: 1.5px;
+            border-radius: inherit;
+            box-sizing: border-box;
+            overflow: hidden;
+            pointer-events: none;
+            background: conic-gradient(rgba(236, 72, 153, 0.45), rgba(59, 130, 246, 0.45),
+                rgba(16, 185, 129, 0.45), rgba(245, 158, 11, 0.45), rgba(236, 72, 153, 0.45));
+            -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            -webkit-mask-composite: xor;
+            mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+            mask-composite: exclude;
+        }
+
+        .unread-flow-border > i {
+            display: block;
+            position: absolute;
+            top: -50%;
+            left: -125%;
+            width: 250%;
+            height: 200%;
+            background: repeating-linear-gradient(115deg,
+                rgba(236, 72, 153, 0) 0%,
+                rgba(236, 72, 153, 0) 14%,
+                #ec4899 22%,
+                #3b82f6 28%,
+                #10b981 34%,
+                #f59e0b 40%,
+                rgba(245, 158, 11, 0) 48%,
+                rgba(245, 158, 11, 0) 60%);
+            will-change: transform;
+            animation: unreadBorderSweep 3.5s linear infinite;
+        }
+
+        @keyframes unreadBorderSweep {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(100%); }
+        }
+
+        /* 独立未读物理律动弹跳（仅 transform，纯合成器） */
         .unread-bounce-active {
             animation: unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-aurora {
-            animation: unreadAurora 3s ease-in-out infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-pulse {
-            animation: unreadPulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-beacon {
-            animation: unreadBeacon 2.5s ease-in-out infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-ripple {
-            animation: unreadRipple 2.2s cubic-bezier(0, 0.2, 0.8, 1) infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
-        }
-
-        .unread-bounce-active.unread-effect-border_stream {
-            animation: unreadBorderStream 3.5s linear infinite, unreadSpringBounce 2.2s cubic-bezier(0.28, 0.84, 0.42, 1) infinite !important;
         }
 
         @keyframes unreadSpringBounce {
@@ -912,41 +936,37 @@
             }
         }
 
-        /* 5. 跑马灯炫彩边框 */
-        .unread-effect-border_stream {
-            animation: unreadBorderStream 3.5s linear infinite !important;
-        }
-
-        @keyframes unreadBorderStream {
-            0% {
-                box-shadow: -6px -4px 14px rgba(236, 72, 153, 0.5), 6px 4px 14px rgba(59, 130, 246, 0.4);
-                border-color: rgba(236, 72, 153, 0.8);
-            }
-            25% {
-                box-shadow: 6px -4px 14px rgba(16, 185, 129, 0.5), -6px 4px 14px rgba(245, 158, 11, 0.4);
-                border-color: rgba(16, 185, 129, 0.8);
-            }
-            50% {
-                box-shadow: 6px 4px 14px rgba(59, 130, 246, 0.5), -6px -4px 14px rgba(236, 72, 153, 0.4);
-                border-color: rgba(59, 130, 246, 0.8);
-            }
-            75% {
-                box-shadow: -6px 4px 14px rgba(245, 158, 11, 0.5), 6px -4px 14px rgba(16, 185, 129, 0.4);
-                border-color: rgba(245, 158, 11, 0.8);
-            }
-            100% {
-                box-shadow: -6px -4px 14px rgba(236, 72, 153, 0.5), 6px 4px 14px rgba(59, 130, 246, 0.4);
-                border-color: rgba(236, 72, 153, 0.8);
+        /* 系统开启「减弱动态效果」时：不播放动画，仅保留静态未读描边 */
+        @media (prefers-reduced-motion: reduce) {
+            .unread-bounce-active,
+            .widget-item[class*="unread-effect-"]::after,
+            .unread-flow-border > i {
+                animation: none !important;
             }
         }
 
-        /* 鼠标移入标记已阅后的平滑消退过度类 */
+        /* 鼠标移入标记已阅后的平滑消退过渡类 */
         .unread-marked-read {
             animation: none !important;
             box-shadow: none !important;
             border-color: rgba(128, 128, 128, 0.15) !important;
             transform: translateY(0) !important;
             transition: all 0.35s ease !important;
+        }
+
+        .unread-marked-read::after {
+            animation: none !important;
+            opacity: 0 !important;
+            transition: opacity 0.35s ease !important;
+        }
+
+        .unread-marked-read .unread-flow-border {
+            opacity: 0 !important;
+            transition: opacity 0.35s ease !important;
+        }
+
+        .unread-marked-read .unread-flow-border > i {
+            animation: none !important;
         }
     </style>
     <script>
@@ -1908,10 +1928,16 @@
             const unreadBounceClass = (notif.unread && unreadBounceConfig.enabled)
                 ? 'unread-bounce-active'
                 : '';
+            // 跑马灯炫彩边框使用独立流光层（外层固定 mask 描边环 + 内层平移渐变），
+            // 只动画 transform，避免无限循环动画在透明窗口里反复重绘阴影
+            const flowBorderHtml = unreadEffectClass === 'unread-effect-border_stream'
+                ? '<span class="unread-flow-border" aria-hidden="true"><i></i></span>'
+                : '';
 
             const template = document.createElement('template');
             template.innerHTML = `
                 <div class="widget-item priority-${priorityClass} ${pinnedClass} ${expandedClass} ${unreadEffectClass} ${unreadBounceClass}" data-id="${notif.id}" onclick="toggleExpand(${notif.id})" onmouseenter="markNotificationRead(${notif.id}, this)" title="${notif.expanded ? '点击收起详情' : '点击展开查看详情'}">
+                    ${flowBorderHtml}
                     <div class="widget-item-header">
                         <span class="widget-item-title">${escapeHtml(notif.title || 'Gotify 通知')}</span>
                         <div class="widget-item-meta">
