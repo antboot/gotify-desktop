@@ -62,6 +62,12 @@ const translations = {
         'highOnly': '仅高优先级 (优先级 >= 8)',
         'testSound': '测试声音',
 
+        // 验证码自动复制
+        'autoCopySettings': '验证码自动复制',
+        'enableAutoCopyCode': '自动复制验证码',
+        'enableAutoCopyCodeDesc': '收到含验证码的通知时，只提取验证码并自动复制到剪贴板',
+        'codeCopiedToast': '已自动复制验证码',
+
         // 新消息未读特效
         'unreadEffectSettings': '新消息特效设置',
         'unreadEffect': '未读视觉特效',
@@ -162,6 +168,12 @@ const translations = {
         'mediumHighPriorities': 'Medium & High (>= 5)',
         'highOnly': 'High Only (>= 8)',
         'testSound': 'Test Sound',
+
+        // Verification code auto-copy
+        'autoCopySettings': 'Verification Code Auto-Copy',
+        'enableAutoCopyCode': 'Auto-Copy Verification Codes',
+        'enableAutoCopyCodeDesc': 'Extract and copy only the verification code to the clipboard when a matching notification arrives',
+        'codeCopiedToast': 'Verification code copied',
 
         // Unread Effect Settings
         'unreadEffectSettings': 'Unread Effect Settings',

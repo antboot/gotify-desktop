@@ -665,6 +665,22 @@
             </div>
         </div>
 
+        <!-- 验证码自动复制设置 -->
+        <div class="settings-section">
+            <div class="settings-section-title" data-i18n="autoCopySettings">验证码自动复制</div>
+
+            <div class="toggle-group">
+                <div>
+                    <label for="autoCopyCode" data-i18n="enableAutoCopyCode">自动复制验证码</label>
+                    <div class="toggle-desc" data-i18n="enableAutoCopyCodeDesc">收到含验证码的通知时，只提取验证码并自动复制到剪贴板</div>
+                </div>
+                <label class="toggle-switch">
+                    <input type="checkbox" id="autoCopyCode" onchange="saveAutoCopySettings()">
+                    <span class="toggle-slider"></span>
+                </label>
+            </div>
+        </div>
+
         <!-- 新消息特效设置 -->
         <div class="settings-section">
             <div class="settings-section-title" data-i18n="unreadEffectSettings">新消息特效设置</div>
@@ -1026,6 +1042,35 @@
             }
         }
 
+        // 加载验证码自动复制设置
+        async function loadAutoCopySettings() {
+            if (typeof window.__TAURI_INTERNALS__ === 'undefined') return;
+            try {
+                const { invoke } = window.__TAURI_INTERNALS__;
+                const config = await invoke('get_autocopy_config');
+                const checkbox = document.getElementById('autoCopyCode');
+                if (checkbox) checkbox.checked = !config || config.enabled !== false;
+            } catch (error) {
+                console.error('加载验证码自动复制设置失败:', error);
+            }
+        }
+
+        // 保存验证码自动复制设置
+        async function saveAutoCopySettings() {
+            if (typeof window.__TAURI_INTERNALS__ === 'undefined') return;
+            const checkbox = document.getElementById('autoCopyCode');
+            const enabled = checkbox.checked;
+            try {
+                const { invoke } = window.__TAURI_INTERNALS__;
+                await invoke('save_autocopy_config', { enabled });
+                showStatus(t('settingsSaved'), 'success');
+            } catch (error) {
+                console.error('保存验证码自动复制设置失败:', error);
+                checkbox.checked = !enabled;
+                showStatus(t('settingsSaveFailed'), 'error');
+            }
+        }
+
         // 测试通知声音
         function testNotificationSound() {
             try {
@@ -1322,6 +1367,7 @@
             loadAutoLaunch();
             loadShowInDock();
             loadSoundSettings();
+            loadAutoCopySettings();
             loadUnreadEffect();
             loadUnreadBounce();
             listenConnectionStatus();

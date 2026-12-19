@@ -68,11 +68,18 @@ mod macos_window {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGDisplayIsAsleep(display: u32) -> u32;
+        fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
         fn CGRectMakeWithDictionaryRepresentation(dict: *mut c_void, rect: *mut CGRect) -> u8;
         static kCGWindowNumber: *const c_void;
         static kCGWindowBounds: *const c_void;
         static kCGWindowAlpha: *const c_void;
         static kCGWindowLayer: *const c_void;
+    }
+
+    // CGDisplayCreateUUIDFromDisplayID 声明在 ColorSync 框架里
+    #[link(name = "ColorSync", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *mut c_void;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -81,7 +88,44 @@ mod macos_window {
         fn CFArrayGetValueAtIndex(array: *mut c_void, index: isize) -> *mut c_void;
         fn CFDictionaryGetValue(dict: *mut c_void, key: *const c_void) -> *mut c_void;
         fn CFNumberGetValue(number: *mut c_void, number_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFUUIDCreateString(alloc: *mut c_void, uuid: *mut c_void) -> *mut c_void;
+        fn CFStringGetCString(s: *mut c_void, buffer: *mut c_char, buffer_size: isize, encoding: u32) -> u8;
         fn CFRelease(cf: *mut c_void);
+    }
+
+    /// 根据显示器的逻辑边界（全局点坐标，主屏左上为原点）找到对应的 CGDirectDisplayID，
+    /// 并返回 macOS 用来持久识别这块显示器的 UUID（跨重启/换分辨率保持稳定）。
+    pub fn display_uuid_for_bounds(x: f64, y: f64, w: f64, h: f64) -> Option<String> {
+        unsafe {
+            let mut ids = [0u32; 16];
+            let mut count: u32 = 0;
+            if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 || count == 0 {
+                return None;
+            }
+            let mut best: Option<(f64, u32)> = None;
+            for &id in ids.iter().take(count as usize) {
+                let b = CGDisplayBounds(id);
+                let score = (b.origin.x - x).abs()
+                    + (b.origin.y - y).abs()
+                    + (b.size.width - w).abs()
+                    + (b.size.height - h).abs();
+                if score <= 4.0 && best.map_or(true, |(s, _)| score < s) {
+                    best = Some((score, id));
+                }
+            }
+            let display_id = best?.1;
+            let uuid = CGDisplayCreateUUIDFromDisplayID(display_id);
+            if uuid.is_null() { return None; }
+            let cf_str = CFUUIDCreateString(std::ptr::null_mut(), uuid);
+            CFRelease(uuid);
+            if cf_str.is_null() { return None; }
+            let mut buf = [0 as c_char; 64];
+            // kCFStringEncodingUTF8 = 0x08000100
+            let ok = CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, 0x0800_0100);
+            CFRelease(cf_str);
+            if ok == 0 { return None; }
+            Some(std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        }
     }
 
     /// 判断该窗口在给定屏幕坐标点（CoreGraphics 全局坐标，主屏左上角为原点、y 向下）
@@ -986,6 +1030,317 @@ fn save_sound_config(sound_enabled: bool, min_priority: u32) -> Result<(), Strin
         .map_err(|e| format!("保存声音设置失败: {}", e))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 验证码自动复制
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct AutoCopyConfig {
+    #[serde(default = "default_autocopy_enabled")]
+    enabled: bool,
+}
+
+fn default_autocopy_enabled() -> bool {
+    true
+}
+
+impl Default for AutoCopyConfig {
+    fn default() -> Self {
+        AutoCopyConfig { enabled: true }
+    }
+}
+
+fn load_autocopy_config_from_file() -> AutoCopyConfig {
+    let config_dir = get_config_dir();
+    let config_path = format!("{}/.gotify_autocopy_config.json", config_dir);
+    if let Ok(content) = std::fs::read_to_string(&config_path) {
+        if let Ok(config) = serde_json::from_str::<AutoCopyConfig>(&content) {
+            return config;
+        }
+    }
+    AutoCopyConfig::default()
+}
+
+#[tauri::command]
+fn get_autocopy_config() -> AutoCopyConfig {
+    load_autocopy_config_from_file()
+}
+
+#[tauri::command]
+fn save_autocopy_config(enabled: bool) -> Result<(), String> {
+    let config = AutoCopyConfig { enabled };
+    let config_dir = get_config_dir();
+    let config_path = format!("{}/.gotify_autocopy_config.json", config_dir);
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap())
+        .map_err(|e| format!("保存验证码自动复制设置失败: {}", e))
+}
+
+/// 验证码语境关键词（小写匹配）
+const VERIFICATION_KEYWORDS: &[&str] = &[
+    "验证码",
+    "校验码",
+    "动态码",
+    "动态密码",
+    "确认码",
+    "安全码",
+    "登录码",
+    "认证码",
+    "短信码",
+    "激活码",
+    "verification code",
+    "verify code",
+    "security code",
+    "confirmation code",
+    "login code",
+    "sign-in code",
+    "sign in code",
+    "authentication code",
+    "auth code",
+    "one-time password",
+    "one time password",
+    "one-time code",
+    "one time code",
+    "2fa code",
+    "two-factor code",
+    "two factor code",
+    "otp",
+    "passcode",
+];
+
+/// 数字前面出现这些标签时，更可能是尾号/单号/金额而不是验证码
+const NON_CODE_LABELS: &[&str] = &[
+    "尾号", "卡号", "账号", "帐号", "手机号", "手机", "电话", "订单", "单号", "编号", "工号",
+    "房号", "余额", "金额", "积分", "流量", "价格", "优惠", "座位", "序号", "批次", "版本",
+    "区号", "分机", "邮编", "号码", "第", "满", "立减", "返现", "no.", "order", "account", "card",
+    "phone", "amount",
+];
+
+/// 数字后面紧跟这些单位时，大多表示年份/金额/时长/数量而不是验证码
+const NON_CODE_UNITS: &[&str] = &[
+    "年", "月", "日", "元", "块", "角", "分", "秒", "分钟", "小时", "天", "周", "岁", "位",
+    "个", "次", "条", "笔", "楼", "室", "层", "折", "减", "%", "％", "℃", "度", "克", "千克", "米",
+    "公里", "km", "KM", "MB", "GB", "KB", "万", "亿", "千", "百", "股", "点", "倍", "件", "台",
+    "张", "号",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeCandidate {
+    code: String,
+    start: usize,
+    end: usize,
+}
+
+fn normalize_fullwidth_digits(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '\u{FF10}'..='\u{FF19}' => {
+                char::from_u32(c as u32 - 0xFF10 + b'0' as u32).unwrap_or(c)
+            }
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn find_verification_keywords(lower: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for keyword in VERIFICATION_KEYWORDS {
+        for (start, matched) in lower.match_indices(keyword) {
+            let end = start + matched.len();
+            // 英文关键词要求整词匹配，避免 "otp" 命中其它单词的一部分
+            if keyword.is_ascii() {
+                let before_alnum = lower[..start]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_ascii_alphanumeric())
+                    .unwrap_or(false);
+                let after_alnum = lower[end..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric())
+                    .unwrap_or(false);
+                if before_alnum || after_alnum {
+                    continue;
+                }
+            }
+            spans.push((start, end));
+        }
+    }
+    spans
+}
+
+/// 提取 4~8 位纯数字验证码；支持 "123 456" / "123-456" 这种分组写法（合并输出纯数字）
+fn collect_digit_candidates(text: &str) -> Vec<CodeCandidate> {
+    let bytes = text.as_bytes();
+    let mut candidates = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut pos = i;
+        loop {
+            let group_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let group_len = pos - group_start;
+            groups.push((group_start, pos));
+            // 单组超过 4 位就不再与后面的数字合并（例如 "123456 5分钟" 不能拼成 1234565）
+            if group_len > 4 || groups.len() >= 3 {
+                break;
+            }
+            let mut next = pos;
+            if next < bytes.len() && matches!(bytes[next], b' ' | b'-' | b'\t') {
+                next += 1;
+                if next < bytes.len() && bytes[next].is_ascii_digit() {
+                    pos = next;
+                    continue;
+                }
+            }
+            break;
+        }
+        let total: usize = groups.iter().map(|(s, e)| e - s).sum();
+        if (4..=8).contains(&total) {
+            let mut code = String::with_capacity(total);
+            for &(s, e) in &groups {
+                code.push_str(&text[s..e]);
+            }
+            candidates.push(CodeCandidate {
+                code,
+                start: groups[0].0,
+                end: groups.last().map(|g| g.1).unwrap_or(pos),
+            });
+        }
+        i = if pos > i { pos } else { i + 1 };
+    }
+    candidates
+}
+
+fn chars_before(text: &str, byte_idx: usize, count: usize) -> String {
+    let mut chars: Vec<char> = text[..byte_idx].chars().rev().take(count).collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn chars_after(text: &str, byte_idx: usize, count: usize) -> String {
+    text[byte_idx..].chars().take(count).collect()
+}
+
+fn preceded_by_non_code_label(before: &str) -> bool {
+    let mut s = before.trim_end();
+    loop {
+        let Some(c) = s.chars().last() else { break };
+        if matches!(c, '为' | '是' | '：' | ':' | '#' | ' ' | '　') {
+            s = &s[..s.len() - c.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    NON_CODE_LABELS.iter().any(|label| s.ends_with(label))
+}
+
+fn followed_by_non_code_unit(after: &str) -> bool {
+    let trimmed = after.trim_start_matches([' ', '\t', '　']);
+    NON_CODE_UNITS.iter().any(|unit| trimmed.starts_with(unit))
+}
+
+/// 从通知标题+正文中提取验证码；只有明确出现验证码关键词且附近存在 4~8 位数字时才返回。
+/// 返回内容只包含验证码本身（去掉空格/连字符）。
+fn extract_verification_code(title: &str, message: &str) -> Option<String> {
+    let normalized = normalize_fullwidth_digits(&format!("{}\n{}", title, message));
+    let lower = normalized.to_ascii_lowercase();
+    let keyword_spans = find_verification_keywords(&lower);
+    if keyword_spans.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(i64, CodeCandidate)> = None;
+    for cand in collect_digit_candidates(&normalized) {
+        let before = chars_before(&normalized, cand.start, 12);
+        let after = chars_after(&normalized, cand.end, 10);
+        let before_lower = before.to_ascii_lowercase();
+
+        if preceded_by_non_code_label(&before_lower) || followed_by_non_code_unit(&after) {
+            continue;
+        }
+        // 数字紧贴英文字母时通常是更长编号的一部分（如 G123456），不截取子串
+        if normalized[..cand.start]
+            .chars()
+            .next_back()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false)
+            || normalized[cand.end..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        // 小数（如 1234.56）不是验证码
+        if let Some(rest) = normalized[cand.end..].strip_prefix('.') {
+            if rest.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                continue;
+            }
+        }
+        // 链接里的数字片段不当作验证码
+        let token_start = normalized[..cand.start]
+            .rfind(char::is_whitespace)
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let token_end = normalized[cand.end..]
+            .find(char::is_whitespace)
+            .map(|idx| cand.end + idx)
+            .unwrap_or(normalized.len());
+        let token_lower = &lower[token_start..token_end];
+        if token_lower.contains("http://") || token_lower.contains("https://") || token_lower.contains("www.") {
+            continue;
+        }
+
+        let Some(distance) = keyword_spans
+            .iter()
+            .map(|&(ks, ke)| {
+                if cand.end <= ks {
+                    ks - cand.end
+                } else if ke <= cand.start {
+                    cand.start - ke
+                } else {
+                    0
+                }
+            })
+            .min()
+        else {
+            continue;
+        };
+        // 离关键词太远的数字多半不是这条通知里的验证码
+        if distance > 60 {
+            continue;
+        }
+        let length_penalty = match cand.code.len() {
+            6 => 0,
+            4 | 8 => 3,
+            _ => 6,
+        };
+        let score = distance as i64 * 10 + length_penalty;
+        if best.as_ref().map(|(best_score, _)| score < *best_score).unwrap_or(true) {
+            best = Some((score, cand));
+        }
+    }
+    best.map(|(_, cand)| cand.code)
+}
+
+/// 把文本写入系统剪贴板（macOS 使用 NSPasteboard，Windows 使用系统剪贴板）
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板: {}", e))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| format!("写入剪贴板失败: {}", e))
+}
+
 #[tauri::command]
 fn get_unread_effect() -> String {
     let config_dir = get_config_dir();
@@ -1071,6 +1426,9 @@ pub struct WidgetConfig {
     pub floating_opacity: f64,
     #[serde(default = "default_desktop_opacity")]
     pub desktop_opacity: f64,
+    /// 按「显示器组合 + 各屏逻辑分辨率」分别记住的位置/尺寸
+    #[serde(default)]
+    pub placements: HashMap<String, WindowPlacement>,
 }
 
 impl Default for WidgetConfig {
@@ -1083,6 +1441,7 @@ impl Default for WidgetConfig {
             opacity: 0.70,
             floating_opacity: 0.92,
             desktop_opacity: 0.45,
+            placements: HashMap::new(),
         }
     }
 }
@@ -1124,6 +1483,653 @@ fn save_widget_config_to_file(config: &WidgetConfig) -> Result<(), String> {
         .map_err(|e| format!("保存小组件配置失败: {}", e))
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 显示器配置感知的窗口位置记忆
+//
+// 旧实现只保存一份「物理像素」坐标，并直接 set_position(Physical)：
+// 1. macOS 上窗口坐标是逻辑点（point），tao 的 Physical 换算用的是「窗口当前所在屏幕」的
+//    缩放系数——在 Mi monitor（2x）保存的坐标拿到虚拟屏（1x）还原，逻辑位置直接翻倍；
+// 2. 显示器组合变化时 macOS 会先把窗口挪到剩余屏幕并夹紧，随后 Moved 事件又把夹紧后的
+//    坐标写回配置，覆盖掉原来的位置。于是每次切换配置窗口都会漂移。
+//
+// 现在：
+// - 以「当前显示器组合 + 各显示器逻辑分辨率」为 key（与 macOS 自己的 DisplaySets 同思路），
+//   每个配置单独记录窗口所在显示器、相对该显示器左上角的逻辑点坐标和尺寸；
+// - 只在配置稳定时由用户操作（移动/缩放/贴边）写入当前配置的槽位，显示器变化引起的
+//   系统自动挪动全部丢弃；
+// - 显示器组合变化并稳定后，自动把窗口放回该配置对应的位置。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 进程内单调时钟（毫秒），用于抑制窗口与防抖判断
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct WindowPlacement {
+    /// 显示器身份（macOS 上为 CGDisplay UUID，例如 "40160414-A135-..."）
+    pub display: String,
+    /// 窗口左上角相对该显示器左上角的逻辑点坐标
+    pub rel_x: f64,
+    pub rel_y: f64,
+    /// 保存时的逻辑尺寸（点）
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    /// 最近一次保存时间（unix 秒），用于遇到从未见过的配置时做兜底挑选
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug)]
+struct DisplayInfo {
+    key: String,
+    logical_x: f64,
+    logical_y: f64,
+    logical_w: f64,
+    logical_h: f64,
+    /// 该显示器当前的缩放系数（备份因子）
+    scale: f64,
+}
+
+impl DisplayInfo {
+    fn token(&self) -> String {
+        format!(
+            "{}:{}x{}",
+            self.key,
+            self.logical_w.round() as i64,
+            self.logical_h.round() as i64
+        )
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.logical_x
+            && x < self.logical_x + self.logical_w
+            && y >= self.logical_y
+            && y < self.logical_y + self.logical_h
+    }
+
+    fn is_main(&self) -> bool {
+        self.logical_x.abs() < 0.5 && self.logical_y.abs() < 0.5
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    Widget,
+    Shelf,
+}
+
+impl WindowKind {
+    fn clamp_size(self, w: f64, h: f64) -> (f64, f64) {
+        match self {
+            WindowKind::Widget => (w.clamp(200.0, 800.0), h.clamp(140.0, 800.0)),
+            WindowKind::Shelf => (w.max(200.0), h.max(140.0)),
+        }
+    }
+}
+
+static WIDGET_CFG_LOCK: Mutex<()> = Mutex::new(());
+static SHELF_CFG_LOCK: Mutex<()> = Mutex::new(());
+
+fn update_widget_config<F: FnOnce(&mut WidgetConfig)>(f: F) {
+    let _guard = WIDGET_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_widget_config_from_file();
+    f(&mut cfg);
+    let _ = save_widget_config_to_file(&cfg);
+}
+
+fn update_shelf_config<F: FnOnce(&mut AppShelfConfig)>(f: F) {
+    let _guard = SHELF_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_app_shelf_config_from_file();
+    f(&mut cfg);
+    let _ = save_app_shelf_config_to_file(&cfg);
+}
+
+fn displays_from_monitors(monitors: Vec<tauri::Monitor>) -> Vec<DisplayInfo> {
+    let mut out: Vec<DisplayInfo> = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let scale = m.scale_factor();
+        let scale = if scale > 0.1 { scale } else { 1.0 };
+        let pos = m.position();
+        let size = m.size();
+        let logical_x = pos.x as f64 / scale;
+        let logical_y = pos.y as f64 / scale;
+        let logical_w = size.width as f64 / scale;
+        let logical_h = size.height as f64 / scale;
+
+        // macOS 用显示器 UUID 作为稳定身份：同一块屏换分辨率/重启都不变
+        #[cfg(target_os = "macos")]
+        let key = macos_window::display_uuid_for_bounds(logical_x, logical_y, logical_w, logical_h)
+            .unwrap_or_else(|| format!("unknown@{}+{}", logical_x.round() as i64, logical_y.round() as i64));
+
+        // 其他平台退化为设备名（Windows 的 \\.\DISPLAYn），再不行用原点
+        #[cfg(target_os = "windows")]
+        let key = m
+            .name()
+            .cloned()
+            .unwrap_or_else(|| format!("display@{}+{}", logical_x.round() as i64, logical_y.round() as i64));
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let key = format!("display@{}+{}", logical_x.round() as i64, logical_y.round() as i64);
+
+        out.push(DisplayInfo { key, logical_x, logical_y, logical_w, logical_h, scale });
+    }
+    out.sort_by(|a, b| {
+        a.logical_x
+            .partial_cmp(&b.logical_x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.logical_y.partial_cmp(&b.logical_y).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+fn config_key_from_displays(displays: &[DisplayInfo]) -> String {
+    let mut tokens: Vec<String> = displays.iter().map(|d| d.token()).collect();
+    tokens.sort();
+    tokens.join("|")
+}
+
+fn display_by_key<'a>(displays: &'a [DisplayInfo], key: &str) -> Option<&'a DisplayInfo> {
+    displays.iter().find(|d| d.key == key)
+}
+
+fn display_containing<'a>(displays: &'a [DisplayInfo], x: f64, y: f64) -> Option<&'a DisplayInfo> {
+    displays.iter().find(|d| d.contains(x, y))
+}
+
+fn distance_to_display(d: &DisplayInfo, x: f64, y: f64) -> f64 {
+    let cx = x.clamp(d.logical_x, d.logical_x + d.logical_w);
+    let cy = y.clamp(d.logical_y, d.logical_y + d.logical_h);
+    ((x - cx).powi(2) + (y - cy).powi(2)).sqrt()
+}
+
+fn nearest_display<'a>(displays: &'a [DisplayInfo], x: f64, y: f64) -> Option<&'a DisplayInfo> {
+    displays.iter().min_by(|a, b| {
+        distance_to_display(a, x, y)
+            .partial_cmp(&distance_to_display(b, x, y))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.key.cmp(&b.key))
+    })
+}
+
+fn main_display<'a>(displays: &'a [DisplayInfo]) -> Option<&'a DisplayInfo> {
+    displays.iter().find(|d| d.is_main()).or_else(|| displays.first())
+}
+
+/// 把相对坐标限制在显示器范围内：纵向必须完整可见（与原生 constrainFrameRect 一致），
+/// 横向允许像原来一样略微探出屏幕边缘，但至少保留 48pt 可点击区域。
+fn clamp_rel(rel_x: f64, rel_y: f64, win_w: f64, win_h: f64, d: &DisplayInfo) -> (f64, f64) {
+    let min_x = -(win_w - 48.0).max(0.0);
+    let max_x = (d.logical_w - 48.0).max(min_x);
+    let x = rel_x.clamp(min_x, max_x);
+    let max_y = (d.logical_h - win_h).max(0.0);
+    let y = rel_y.clamp(0.0, max_y);
+    (x, y)
+}
+
+fn legacy_size(kind: WindowKind) -> (f64, f64) {
+    match kind {
+        WindowKind::Widget => {
+            let cfg = load_widget_config_from_file();
+            (
+                cfg.widget_width.clamp(200, 800) as f64,
+                cfg.widget_height.clamp(140, 800) as f64,
+            )
+        }
+        WindowKind::Shelf => {
+            let cfg = load_app_shelf_config_from_file();
+            (cfg.window_width.max(200) as f64, cfg.window_height.max(140) as f64)
+        }
+    }
+}
+
+/// 旧版本保存的全局坐标（按物理像素写进去的，迁移时需按目标屏幕缩放系数换算回逻辑点）
+fn legacy_position(kind: WindowKind) -> Option<(f64, f64)> {
+    match kind {
+        WindowKind::Widget => {
+            let cfg = load_widget_config_from_file();
+            match (cfg.widget_x, cfg.widget_y) {
+                (Some(x), Some(y)) if (-5000..=10000).contains(&x) && (-5000..=10000).contains(&y) => {
+                    Some((x as f64, y as f64))
+                }
+                _ => None,
+            }
+        }
+        WindowKind::Shelf => {
+            let cfg = load_app_shelf_config_from_file();
+            match (cfg.window_x, cfg.window_y) {
+                (Some(x), Some(y)) if (-5000..=10000).contains(&x) && (-5000..=10000).contains(&y) => {
+                    Some((x as f64, y as f64))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn load_placements(kind: WindowKind) -> HashMap<String, WindowPlacement> {
+    match kind {
+        WindowKind::Widget => load_widget_config_from_file().placements,
+        WindowKind::Shelf => load_app_shelf_config_from_file().placements,
+    }
+}
+
+fn store_placement(kind: WindowKind, config_key: &str, placement: WindowPlacement) {
+    let w = placement.width.round() as u32;
+    let h = placement.height.round() as u32;
+    match kind {
+        WindowKind::Widget => update_widget_config(|cfg| {
+            cfg.widget_width = w;
+            cfg.widget_height = h;
+            cfg.placements.insert(config_key.to_string(), placement);
+        }),
+        WindowKind::Shelf => update_shelf_config(|cfg| {
+            cfg.window_width = w;
+            cfg.window_height = h;
+            cfg.placements.insert(config_key.to_string(), placement);
+        }),
+    }
+}
+
+fn window_logical_rect(ww: &tauri::WebviewWindow) -> Option<(f64, f64, f64, f64)> {
+    let scale = ww.scale_factor().ok()?;
+    let scale = if scale > 0.1 { scale } else { 1.0 };
+    let pos = ww.outer_position().ok()?;
+    let size = ww.outer_size().ok()?;
+    Some((
+        pos.x as f64 / scale,
+        pos.y as f64 / scale,
+        size.width as f64 / scale,
+        size.height as f64 / scale,
+    ))
+}
+
+/// 以逻辑点坐标移动窗口。
+/// tao 的 `set_position(Physical)` 会用「窗口当前所在屏幕」的 scale_factor 除回逻辑点；
+/// 这里用同一个 scale 把目标逻辑坐标乘成 Physical，换算结果恰好等于目标逻辑点，
+/// 不受窗口当前在哪块屏幕、各屏幕缩放是否一致的影响。
+fn set_logical_position(ww: &tauri::WebviewWindow, logical_x: f64, logical_y: f64) {
+    let scale = ww.scale_factor().unwrap_or(1.0);
+    let scale = if scale > 0.1 { scale } else { 1.0 };
+    let _ = ww.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+        x: (logical_x * scale).round() as i32,
+        y: (logical_y * scale).round() as i32,
+    }));
+}
+
+fn apply_placement(
+    ww: &tauri::WebviewWindow,
+    kind: WindowKind,
+    placement: &WindowPlacement,
+    displays: &[DisplayInfo],
+) -> bool {
+    let Some(d) = display_by_key(displays, &placement.display) else {
+        return false;
+    };
+    let (w, h) = if placement.width > 0.0 && placement.height > 0.0 {
+        kind.clamp_size(placement.width, placement.height)
+    } else {
+        legacy_size(kind)
+    };
+    // 先尺寸后位置：AppKit 改尺寸时以左下角为锚点，会临时改变 top-left，
+    // 之后按左上角重新定位才能落到准确坐标。
+    let _ = ww.set_size(tauri::Size::Logical(tauri::LogicalSize { width: w, height: h }));
+    let (rel_x, rel_y) = clamp_rel(placement.rel_x, placement.rel_y, w, h, d);
+    let target_x = d.logical_x + rel_x;
+    let target_y = d.logical_y + rel_y;
+    debug_log!(
+        "🎯 apply {:?}: display={} rel=({:.1},{:.1}) size={}x{} -> logical=({:.1},{:.1}) window_scale={:.1} rect_before={:?}",
+        kind, d.key, rel_x, rel_y, w, h, target_x, target_y, ww.scale_factor().unwrap_or(1.0), window_logical_rect(ww)
+    );
+    set_logical_position(ww, target_x, target_y);
+    true
+}
+
+fn key_display_ids(key: &str) -> Vec<&str> {
+    let mut ids: Vec<&str> = key
+        .split('|')
+        .filter_map(|token| token.split(':').next())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// `prev_key` 为切换前的显示器配置 key（仅在刚发生配置切换时传入）。
+/// 同一组显示器只改分辨率时沿用切换前的布局；否则优先使用当前主屏上的布局，
+/// 绝不把从未见过的配置默认丢到副屏（尤其是不可见的虚拟屏）上。
+fn resolve_placement(
+    kind: WindowKind,
+    displays: &[DisplayInfo],
+    config_key: &str,
+    prev_key: Option<&str>,
+) -> Option<WindowPlacement> {
+    if displays.is_empty() || config_key.is_empty() {
+        return None;
+    }
+    let mut placements = load_placements(kind);
+    if let Some(p) = placements.get(config_key) {
+        if display_by_key(displays, &p.display).is_some() {
+            return Some(p.clone());
+        }
+    }
+
+    let (legacy_w, legacy_h) = legacy_size(kind);
+    let main = main_display(displays)?;
+
+    // 优先级：
+    // 1. 同一组屏幕（只变分辨率）→ 切换前配置的布局
+    // 2. 当前主屏上最新的布局
+    // 3. 旧字段迁移 / 主屏居中
+    let from_prev = prev_key
+        .filter(|pk| *pk != config_key && key_display_ids(pk) == key_display_ids(config_key))
+        .and_then(|pk| placements.get(pk))
+        .filter(|p| display_by_key(displays, &p.display).is_some())
+        .cloned();
+    let candidate: Option<WindowPlacement> = from_prev.or_else(|| {
+        placements
+            .values()
+            .filter(|p| p.display == main.key)
+            .max_by_key(|p| p.updated_at)
+            .cloned()
+    });
+
+    let (display_key, mut base_w, mut base_h, rel_x, rel_y) = if let Some(c) = candidate {
+        let (cw, ch) = if c.width > 0.0 && c.height > 0.0 {
+            kind.clamp_size(c.width, c.height)
+        } else {
+            (legacy_w, legacy_h)
+        };
+        let target = display_by_key(displays, &c.display).unwrap_or(main);
+        (target.key.clone(), cw, ch, c.rel_x, c.rel_y)
+    } else if let Some((lx, ly)) = legacy_position(kind) {
+        // 旧字段是按「物理像素」存的（logical * 当时窗口所在屏幕的 scale），
+        // 迁移时按目标显示器的 scale 除回逻辑点，避免位置翻倍。
+        let (lw, lh) = (legacy_w, legacy_h);
+        let cx = lx + (lw * 0.25);
+        let cy = ly + (lh * 0.25);
+        let target = display_containing(displays, cx, cy)
+            .or_else(|| nearest_display(displays, cx, cy))
+            .unwrap_or(main);
+        let scale = if target.scale > 0.1 { target.scale } else { 1.0 };
+        let logical_x = lx / scale;
+        let logical_y = ly / scale;
+        let rel_y = logical_y - target.logical_y;
+        (
+            target.key.clone(),
+            lw,
+            lh,
+            logical_x - target.logical_x,
+            rel_y,
+        )
+    } else {
+        // 全新安装：主屏居中（保持旧的 center 行为）
+        let (lw, lh) = (legacy_w, legacy_h);
+        (
+            main.key.clone(),
+            lw,
+            lh,
+            (main.logical_w - lw) / 2.0,
+            (main.logical_h - lh) / 2.0,
+        )
+    };
+
+    let Some(display) = display_by_key(displays, &display_key) else {
+        return None;
+    };
+    (base_w, base_h) = kind.clamp_size(base_w, base_h);
+    let (rel_x, rel_y) = clamp_rel(rel_x, rel_y, base_w, base_h, display);
+    let placement = WindowPlacement {
+        display: display.key.clone(),
+        rel_x,
+        rel_y,
+        width: base_w,
+        height: base_h,
+        updated_at: unix_seconds(),
+    };
+    placements.insert(config_key.to_string(), placement.clone());
+    match kind {
+        WindowKind::Widget => update_widget_config(|cfg| {
+            // 只在该槽位不存在时写入，避免覆盖并发保存的更新位置
+            cfg.placements
+                .entry(config_key.to_string())
+                .or_insert_with(|| placement.clone());
+        }),
+        WindowKind::Shelf => update_shelf_config(|cfg| {
+            cfg.placements
+                .entry(config_key.to_string())
+                .or_insert_with(|| placement.clone());
+        }),
+    }
+    Some(placement)
+}
+
+/// 用户操作结束后，把窗口当前位置记到「当前显示器组合」的槽位里。
+fn record_user_placement(
+    ww: &tauri::WebviewWindow,
+    kind: WindowKind,
+    displays: &[DisplayInfo],
+    config_key: &str,
+) {
+    if displays.is_empty() || config_key.is_empty() {
+        return;
+    }
+    let Some((lx, ly, lw, lh)) = window_logical_rect(ww) else {
+        return;
+    };
+    let cx = lx + lw / 2.0;
+    let cy = ly + lh / 2.0;
+    let Some(d) = display_containing(displays, cx, cy).or_else(|| nearest_display(displays, cx, cy)) else {
+        return;
+    };
+    let (w, h) = kind.clamp_size(lw, lh);
+    let (rel_x, rel_y) = clamp_rel(lx - d.logical_x, ly - d.logical_y, w, h, d);
+    let placement = WindowPlacement {
+        display: d.key.clone(),
+        rel_x,
+        rel_y,
+        width: w,
+        height: h,
+        updated_at: unix_seconds(),
+    };
+    debug_log!(
+        "📍 record user placement {:?}: key={} display={} rel=({:.1},{:.1}) size={}x{}",
+        kind, config_key, d.key, rel_x, rel_y, w, h
+    );
+    store_placement(kind, config_key, placement);
+}
+
+/// 记录用户缩放（只更新当前配置槽位的尺寸；位置不动）
+fn record_user_size(kind: WindowKind, config_key: &str, w: u32, h: u32) {
+    match kind {
+        WindowKind::Widget => update_widget_config(|cfg| {
+            cfg.widget_width = w;
+            cfg.widget_height = h;
+            if let Some(p) = cfg.placements.get_mut(config_key) {
+                p.width = w as f64;
+                p.height = h as f64;
+                p.updated_at = unix_seconds();
+            }
+        }),
+        WindowKind::Shelf => update_shelf_config(|cfg| {
+            cfg.window_width = w;
+            cfg.window_height = h;
+            if let Some(p) = cfg.placements.get_mut(config_key) {
+                p.width = w as f64;
+                p.height = h as f64;
+                p.updated_at = unix_seconds();
+            }
+        }),
+    }
+}
+
+fn extend_suppress_save(state: &AppState, ms: u64) {
+    let target = now_ms() + ms;
+    let _ = state.suppress_save_until_ms.fetch_max(target, Ordering::SeqCst);
+}
+
+fn current_config_key_for_app(app: &tauri::AppHandle) -> Option<String> {
+    let ww = app
+        .get_webview_window("main")
+        .or_else(|| app.get_webview_window("app_shelf"))?;
+    let displays = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+    if displays.is_empty() {
+        return None;
+    }
+    Some(config_key_from_displays(&displays))
+}
+
+fn reconcile_window(app: &tauri::AppHandle, ww: &tauri::WebviewWindow, kind: WindowKind, prev_sig: Option<&str>) {
+    let displays = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+    if displays.is_empty() {
+        return;
+    }
+    let key = config_key_from_displays(&displays);
+    let Some(placement) = resolve_placement(kind, &displays, &key, prev_sig) else {
+        return;
+    };
+    {
+        let state: tauri::State<AppState> = app.state();
+        extend_suppress_save(&state, 1500);
+    }
+    apply_placement(ww, kind, &placement, &displays);
+}
+
+/// 显示器组合稳定后，把所有窗口放回该组合对应的位置。
+/// `prev_sig` 是切换前的显示器配置 key：同一组屏幕只改分辨率时，新配置默认沿用这份布局。
+fn reconcile_all_windows(app: &tauri::AppHandle, prev_sig: Option<&str>) {
+    for (label, kind) in [("main", WindowKind::Widget), ("app_shelf", WindowKind::Shelf)] {
+        if let Some(ww) = app.get_webview_window(label) {
+            reconcile_window(app, &ww, kind, prev_sig);
+        }
+    }
+}
+
+/// 显示器组合稳定后，如果某个窗口因为系统重排/过渡被挪到了离该配置记录位置很远的地方
+/// （例如四角之一），把它拉回记录位置。小偏差（菜单栏约束等 <80pt）不处理，避免抖动。
+fn heal_drifted_windows(app: &tauri::AppHandle, stable_sig: &str) {
+    for (label, kind) in [("main", WindowKind::Widget), ("app_shelf", WindowKind::Shelf)] {
+        let Some(ww) = app.get_webview_window(label) else {
+            continue;
+        };
+        let displays = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+        if displays.is_empty() {
+            continue;
+        }
+        let key = config_key_from_displays(&displays);
+        if key != stable_sig {
+            continue;
+        }
+        let Some(placement) = load_placements(kind).get(&key).cloned() else {
+            continue;
+        };
+        let Some(d) = display_by_key(&displays, &placement.display) else {
+            continue;
+        };
+        let (w, h) = if placement.width > 0.0 && placement.height > 0.0 {
+            kind.clamp_size(placement.width, placement.height)
+        } else {
+            legacy_size(kind)
+        };
+        let (rel_x, rel_y) = clamp_rel(placement.rel_x, placement.rel_y, w, h, d);
+        let expected_x = d.logical_x + rel_x;
+        let expected_y = d.logical_y + rel_y;
+        let Some((ax, ay, _, _)) = window_logical_rect(&ww) else {
+            continue;
+        };
+        if (ax - expected_x).abs() > 80.0 || (ay - expected_y).abs() > 80.0 {
+            debug_log!(
+                "🩹 self-heal {:?}: actual=({:.1},{:.1}) expected=({:.1},{:.1})",
+                kind, ax, ay, expected_x, expected_y
+            );
+            {
+                let state: tauri::State<AppState> = app.state();
+                extend_suppress_save(&state, 1500);
+            }
+            apply_placement(&ww, kind, &placement, &displays);
+        }
+    }
+}
+
+/// 轮询显示器集合与各屏逻辑分辨率；变化后等它稳定 700ms 再恢复布局。
+/// 变化期间及恢复后的一小段时间抑制保存，避免 macOS 搬迁窗口的中间坐标污染配置。
+fn start_display_watcher(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+        let mut last_sig = String::new();
+        let mut reconciled_sig = String::new();
+        let mut pending_sig: Option<String> = None;
+        let mut pending_since = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            #[cfg(target_os = "macos")]
+            if macos_window::display_is_asleep() {
+                continue;
+            }
+            let Some(sig) = current_config_key_for_app(&app) else {
+                continue;
+            };
+            if sig != last_sig {
+                debug_log!("🖥️ display config changed: {}", sig);
+                last_sig = sig.clone();
+                pending_sig = Some(sig);
+                pending_since = std::time::Instant::now();
+                {
+                    let state: tauri::State<AppState> = app.state();
+                    state.display_change_seq.fetch_add(1, Ordering::SeqCst);
+                    extend_suppress_save(&state, 1600);
+                }
+                continue;
+            }
+            if let Some(ref ps) = pending_sig {
+                if *ps == sig && pending_since.elapsed() >= std::time::Duration::from_millis(700) {
+                    pending_sig = None;
+                    if sig != reconciled_sig {
+                        debug_log!("♻️ reconcile stable config: {} (prev={})", sig, reconciled_sig);
+                        let prev = if reconciled_sig.is_empty() { None } else { Some(reconciled_sig.as_str()) };
+                        reconcile_all_windows(&app, prev);
+                        reconciled_sig = sig.clone();
+                        {
+                            let state: tauri::State<AppState> = app.state();
+                            extend_suppress_save(&state, 900);
+                            {
+                                let mut stable = state
+                                    .stable_config_sig
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                *stable = reconciled_sig.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            // 配置稳定、抑制期已过、且用户没有在拖动时，纠正被系统挪到别处的窗口
+            if sig == reconciled_sig {
+                let now = now_ms();
+                let can_heal = {
+                    let state: tauri::State<AppState> = app.state();
+                    now >= state.suppress_save_until_ms.load(Ordering::SeqCst)
+                        && now.saturating_sub(state.last_move_event_ms.load(Ordering::SeqCst)) >= 1600
+                };
+                if can_heal {
+                    heal_drifted_windows(&app, &sig);
+                }
+            }
+        }
+    });
+}
+
 struct AppState {
     config: Arc<Mutex<Option<ConnectionConfig>>>,
     ws_running: Arc<Mutex<bool>>,
@@ -1136,6 +2142,16 @@ struct AppState {
     is_suppressing_save: Arc<AtomicBool>,
     /// 小组件移动防抖持久化令牌
     widget_move_debounce_token: Arc<AtomicU64>,
+    /// 窗口缩放防抖持久化令牌
+    widget_resize_debounce_token: Arc<AtomicU64>,
+    /// 显示器组合变化序号：每次检测到显示器集合/分辨率变化时自增
+    display_change_seq: Arc<AtomicU64>,
+    /// now_ms() 小于该值时，不把窗口事件写入持久化配置（显示器重排/程序主动定位期间）
+    suppress_save_until_ms: Arc<AtomicU64>,
+    /// 最近一次「稳定并已恢复布局」的显示器配置 key；只有等于它的窗口事件才允许写入
+    stable_config_sig: Arc<Mutex<String>>,
+    /// 最近一次收到窗口 Moved 事件的时间（now_ms），用于避免在拖动/过渡期间与系统抢窗口
+    last_move_event_ms: Arc<AtomicU64>,
     /// 唤醒/网络恢复时打断 WebSocket 退避等待
     ws_retry_notify: Arc<tokio::sync::Notify>,
 }
@@ -1519,34 +2535,43 @@ async fn snap_window_to_edge(
     edge: String,
 ) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("无法获取主窗口")?;
-    let size = window.outer_size().map_err(|e| format!("获取大小失败: {}", e))?;
-    let mut position = window.outer_position().map_err(|e| format!("获取位置失败: {}", e))?;
-
-    if let Ok(Some(monitor)) = window.current_monitor() {
-        let mon_pos = monitor.position();
-        let mon_size = monitor.size();
-        let scale = monitor.scale_factor();
-        let border_offset = (7.0 * scale).round() as i32;
-
-        let mon_left = mon_pos.x;
-        let mon_right = mon_pos.x + mon_size.width as i32;
-        let win_w = size.width as i32;
-
-        match edge.as_str() {
-            "left" => {
-                position.x = mon_left - border_offset;
-            }
-            "right" => {
-                position.x = mon_right - win_w + border_offset;
-            }
-            _ => {}
-        }
-        let _ = window.set_position(tauri::Position::Physical(position));
-        let mut cfg = load_widget_config_from_file();
-        cfg.widget_x = Some(position.x);
-        cfg.widget_y = Some(position.y);
-        let _ = save_widget_config_to_file(&cfg);
+    let displays = displays_from_monitors(window.available_monitors().unwrap_or_default());
+    let config_key = config_key_from_displays(&displays);
+    let Some((lx, ly, lw, lh)) = window_logical_rect(&window) else {
+        return Ok(());
+    };
+    let cx = lx + lw / 2.0;
+    let cy = ly + lh / 2.0;
+    let Some(display) = display_containing(&displays, cx, cy)
+        .or_else(|| nearest_display(&displays, cx, cy))
+    else {
+        return Ok(());
+    };
+    // 与旧实现一致：吸附后略微探出屏幕边缘 7pt
+    let border_offset = 7.0;
+    let target_rel_x = match edge.as_str() {
+        "left" => -border_offset,
+        "right" => display.logical_w - lw + border_offset,
+        _ => lx - display.logical_x,
+    };
+    let (rel_x, rel_y) = clamp_rel(target_rel_x, ly - display.logical_y, lw, lh, display);
+    {
+        let state: tauri::State<AppState> = app.state();
+        extend_suppress_save(&state, 1200);
     }
+    set_logical_position(&window, display.logical_x + rel_x, display.logical_y + rel_y);
+    store_placement(
+        WindowKind::Widget,
+        &config_key,
+        WindowPlacement {
+            display: display.key.clone(),
+            rel_x,
+            rel_y,
+            width: lw,
+            height: lh,
+            updated_at: unix_seconds(),
+        },
+    );
     Ok(())
 }
 
@@ -1652,6 +2677,27 @@ async fn run_websocket(
                                         } else {
                                             eprintln!("❌ 无法找到主窗口");
                                         }
+
+                                        // 自动识别验证码并只把验证码本身写入剪贴板
+                                        if load_autocopy_config_from_file().enabled {
+                                            if let Some(code) = extract_verification_code(&gotify_msg.title, &gotify_msg.message) {
+                                                match copy_text_to_clipboard(&code) {
+                                                    Ok(_) => {
+                                                        println!("📋 已自动复制验证码 (通知 #{})", gotify_msg.id);
+                                                        if let Some(window) = app.get_webview_window("main") {
+                                                            let _ = window.emit(
+                                                                "verification-code-copied",
+                                                                serde_json::json!({
+                                                                    "code": code,
+                                                                    "message_id": gotify_msg.id
+                                                                }),
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => eprintln!("❌ 自动复制验证码失败: {}", e),
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 Ok(Some(Ok(Message::Ping(_)))) => {
@@ -1741,6 +2787,11 @@ pub fn run() {
             dock_menu_item: Arc::new(Mutex::new(None)),
             is_suppressing_save: Arc::new(AtomicBool::new(true)),
             widget_move_debounce_token: Arc::new(AtomicU64::new(0)),
+            widget_resize_debounce_token: Arc::new(AtomicU64::new(0)),
+            display_change_seq: Arc::new(AtomicU64::new(0)),
+            suppress_save_until_ms: Arc::new(AtomicU64::new(0)),
+            stable_config_sig: Arc::new(Mutex::new(String::new())),
+            last_move_event_ms: Arc::new(AtomicU64::new(0)),
             ws_retry_notify: Arc::new(tokio::sync::Notify::new()),
         })
         .setup(|app| {
@@ -1872,27 +2923,30 @@ pub fn run() {
                 }
             }
             
-            // 恢复桌面小组件位置与大小
+            // 恢复桌面小组件位置与大小（按当前显示器组合取对应的布局）
             tauri::async_runtime::spawn(async move {
                 let state: tauri::State<AppState> = app_handle.state();
-                let widget_config = load_widget_config_from_file();
                 let always_on_top = get_window_always_on_top(app_handle.clone());
 
-                let target_w = widget_config.widget_width.clamp(200, 800);
-                let target_h = widget_config.widget_height.clamp(140, 800);
-                let _ = main_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: target_w as f64,
-                    height: target_h as f64,
-                }));
-
-                if let (Some(wx), Some(wy)) = (widget_config.widget_x, widget_config.widget_y) {
-                    let safe_x = if wx > 10000 || wx < -5000 { 100 } else { wx };
-                    let safe_y = if wy > 10000 || wy < -5000 { 100 } else { wy };
-                    let _ = main_window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-                        x: safe_x,
-                        y: safe_y,
-                    }));
+                let displays = displays_from_monitors(main_window.available_monitors().unwrap_or_default());
+                let config_key = config_key_from_displays(&displays);
+                extend_suppress_save(&state, 2000);
+                if let Some(placement) = resolve_placement(WindowKind::Widget, &displays, &config_key, None) {
+                    apply_placement(&main_window, WindowKind::Widget, &placement, &displays);
+                    if !config_key.is_empty() {
+                        if let Ok(mut sig) = state.stable_config_sig.lock() {
+                            *sig = config_key.clone();
+                        }
+                    }
                 } else {
+                    // 极端兜底：拿不到显示器信息时沿用旧逻辑
+                    let widget_config = load_widget_config_from_file();
+                    let target_w = widget_config.widget_width.clamp(200, 800);
+                    let target_h = widget_config.widget_height.clamp(140, 800);
+                    let _ = main_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                        width: target_w as f64,
+                        height: target_h as f64,
+                    }));
                     let _ = main_window.center();
                 }
 
@@ -1986,6 +3040,9 @@ pub fn run() {
                     let _ = create_app_shelf_window(&shelf_app);
                 });
             }
+
+            // 监听显示器组合/分辨率变化：稳定后把各窗口恢复到该配置对应的位置
+            start_display_watcher(app.handle().clone());
 
             // 创建系统托盘
             use tauri::{menu::{Menu, MenuItem}};
@@ -2131,9 +3188,9 @@ pub fn run() {
                     api.prevent_close();
                 } else if window.label() == "app_shelf" {
                     // 允许销毁应用盒窗口，释放其 WebView 进程；设置项记录为关闭
-                    let mut cfg = load_app_shelf_config_from_file();
-                    cfg.is_open = false;
-                    let _ = save_app_shelf_config_to_file(&cfg);
+                    update_shelf_config(|cfg| {
+                        cfg.is_open = false;
+                    });
                 }
             }
             tauri::WindowEvent::Focused(focused) => {
@@ -2184,71 +3241,159 @@ pub fn run() {
                     }
                 }
             }
-            tauri::WindowEvent::Moved(pos) => {
-                if window.label() == "main" {
-                    let state: tauri::State<AppState> = window.state();
-                    if !state.is_suppressing_save.load(Ordering::SeqCst) {
-                        let token_arc = state.widget_move_debounce_token.clone();
-                        let current_token = token_arc.fetch_add(1, Ordering::SeqCst) + 1;
-                        let target_x = pos.x;
-                        let target_y = pos.y;
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                            if token_arc.load(Ordering::SeqCst) == current_token {
-                                let mut cfg = load_widget_config_from_file();
-                                cfg.widget_x = Some(target_x);
-                                cfg.widget_y = Some(target_y);
-                                let _ = save_widget_config_to_file(&cfg);
-                                println!("💾 小组件位置已防抖保存: x={}, y={}", target_x, target_y);
-                            }
-                        });
-                    }
-                } else if window.label() == "app_shelf" {
-                    let state: tauri::State<AppState> = window.state();
-                    let token_arc = state.widget_move_debounce_token.clone();
-                    let current_token = token_arc.fetch_add(1, Ordering::SeqCst) + 1;
-                    let target_x = pos.x;
-                    let target_y = pos.y;
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                        if token_arc.load(Ordering::SeqCst) == current_token {
-                            let mut cfg = load_app_shelf_config_from_file();
-                            cfg.window_x = Some(target_x);
-                            cfg.window_y = Some(target_y);
-                            let _ = save_app_shelf_config_to_file(&cfg);
-                        }
-                    });
+            tauri::WindowEvent::Moved(_pos) => {
+                let label = window.label().to_string();
+                let kind = match label.as_str() {
+                    "main" => WindowKind::Widget,
+                    "app_shelf" => WindowKind::Shelf,
+                    _ => return,
+                };
+                let state: tauri::State<AppState> = window.state();
+                state.last_move_event_ms.store(now_ms(), Ordering::SeqCst);
+                if state.is_suppressing_save.load(Ordering::SeqCst) {
+                    return;
                 }
-            }
-            tauri::WindowEvent::Resized(size) => {
-                if window.label() == "main" {
-                    let state: tauri::State<AppState> = window.state();
+                if now_ms() < state.suppress_save_until_ms.load(Ordering::SeqCst) {
+                    return;
+                }
+                let app_handle = window.app_handle().clone();
+                let Some(ww) = app_handle.get_webview_window(&label) else {
+                    return;
+                };
+                let displays_at_event = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+                let sig_at_event = config_key_from_displays(&displays_at_event);
+                if sig_at_event.is_empty() {
+                    return;
+                }
+                // 只有「已稳定并完成布局恢复」的配置才允许写入：显示器切换瞬间 macOS 的
+                // 搬迁/夹紧事件即使抢在轮询之前到达，也会被这里丢弃。
+                let stable_now = state
+                    .stable_config_sig
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                if stable_now != sig_at_event {
+                    return;
+                }
+                let seq_at_event = state.display_change_seq.load(Ordering::SeqCst);
+                let token_arc = state.widget_move_debounce_token.clone();
+                let current_token = token_arc.fetch_add(1, Ordering::SeqCst) + 1;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    if token_arc.load(Ordering::SeqCst) != current_token {
+                        return;
+                    }
+                    let state: tauri::State<AppState> = app_handle.state();
                     if state.is_suppressing_save.load(Ordering::SeqCst) {
                         return;
                     }
-
-                    let factor = window.scale_factor().unwrap_or(1.0);
-                    let logical_w = ((size.width as f64) / factor).round() as u32;
-                    let logical_h = ((size.height as f64) / factor).round() as u32;
-
-                    if logical_w >= 200 && logical_w <= 800 && logical_h >= 140 && logical_h <= 800 {
-                        let mut cfg = load_widget_config_from_file();
-                        cfg.widget_width = logical_w;
-                        cfg.widget_height = logical_h;
-                        let _ = save_widget_config_to_file(&cfg);
+                    if now_ms() < state.suppress_save_until_ms.load(Ordering::SeqCst) {
+                        return;
                     }
-                } else if window.label() == "app_shelf" {
-                    let factor = window.scale_factor().unwrap_or(1.0);
-                    let logical_w = ((size.width as f64) / factor).round() as u32;
-                    let logical_h = ((size.height as f64) / factor).round() as u32;
-
-                    if logical_w >= 180 && logical_h >= 120 {
-                        let mut cfg = load_app_shelf_config_from_file();
-                        cfg.window_width = logical_w;
-                        cfg.window_height = logical_h;
-                        let _ = save_app_shelf_config_to_file(&cfg);
+                    if state.display_change_seq.load(Ordering::SeqCst) != seq_at_event {
+                        return;
                     }
+                    let Some(ww) = app_handle.get_webview_window(&label) else {
+                        return;
+                    };
+                    let displays = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+                    let sig_now = config_key_from_displays(&displays);
+                    // 防抖期间显示器配置变了：这是 macOS 搬迁/夹紧窗口，不是用户摆放，直接丢弃
+                    if sig_now.is_empty() || sig_now != sig_at_event {
+                        return;
+                    }
+                    let stable_at_save = state
+                        .stable_config_sig
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    if stable_at_save != sig_now {
+                        return;
+                    }
+                    record_user_placement(&ww, kind, &displays, &sig_now);
+                });
+            }
+            tauri::WindowEvent::Resized(size) => {
+                let label = window.label().to_string();
+                let kind = match label.as_str() {
+                    "main" => WindowKind::Widget,
+                    "app_shelf" => WindowKind::Shelf,
+                    _ => return,
+                };
+                let state: tauri::State<AppState> = window.state();
+                if state.is_suppressing_save.load(Ordering::SeqCst) {
+                    return;
                 }
+                if now_ms() < state.suppress_save_until_ms.load(Ordering::SeqCst) {
+                    return;
+                }
+                let factor = window.scale_factor().unwrap_or(1.0);
+                let factor = if factor > 0.1 { factor } else { 1.0 };
+                let logical_w = ((size.width as f64) / factor).round() as u32;
+                let logical_h = ((size.height as f64) / factor).round() as u32;
+                let valid = match kind {
+                    WindowKind::Widget => {
+                        logical_w >= 200 && logical_w <= 800 && logical_h >= 140 && logical_h <= 800
+                    }
+                    WindowKind::Shelf => logical_w >= 180 && logical_h >= 120,
+                };
+                if !valid {
+                    return;
+                }
+                let app_handle = window.app_handle().clone();
+                let Some(ww) = app_handle.get_webview_window(&label) else {
+                    return;
+                };
+                let displays_at_event = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+                let sig_at_event = config_key_from_displays(&displays_at_event);
+                if sig_at_event.is_empty() {
+                    return;
+                }
+                let stable_now = state
+                    .stable_config_sig
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                if stable_now != sig_at_event {
+                    return;
+                }
+                let seq_at_event = state.display_change_seq.load(Ordering::SeqCst);
+                let token_arc = state.widget_resize_debounce_token.clone();
+                let current_token = token_arc.fetch_add(1, Ordering::SeqCst) + 1;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    if token_arc.load(Ordering::SeqCst) != current_token {
+                        return;
+                    }
+                    let state: tauri::State<AppState> = app_handle.state();
+                    if state.is_suppressing_save.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if now_ms() < state.suppress_save_until_ms.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if state.display_change_seq.load(Ordering::SeqCst) != seq_at_event {
+                        return;
+                    }
+                    let Some(ww) = app_handle.get_webview_window(&label) else {
+                        return;
+                    };
+                    let displays = displays_from_monitors(ww.available_monitors().unwrap_or_default());
+                    let sig_now = config_key_from_displays(&displays);
+                    if sig_now.is_empty() || sig_now != sig_at_event {
+                        return;
+                    }
+                    let stable_at_save = state
+                        .stable_config_sig
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    if stable_at_save != sig_now {
+                        return;
+                    }
+                    // 缩放结束后位置可能也变了（从左上角/左侧拖拽缩放），一并按当前实际位置记录
+                    record_user_placement(&ww, kind, &displays, &sig_now);
+                });
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 println!("🎨 系统主题已更改: {:?}", theme);
@@ -2300,6 +3445,8 @@ pub fn run() {
             set_show_in_dock,
             get_sound_config,
             save_sound_config,
+            get_autocopy_config,
+            save_autocopy_config,
             get_window_always_on_top,
             set_window_always_on_top,
             toggle_window_always_on_top,
@@ -2775,17 +3922,28 @@ async fn set_widget_size(app: tauri::AppHandle, width: u32, height: u32) -> Resu
     let window = app.get_webview_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
 
+    {
+        let state: tauri::State<AppState> = app.state();
+        extend_suppress_save(&state, 1200);
+    }
+
     window.set_size(tauri::Size::Logical(tauri::LogicalSize {
         width: w as f64,
         height: h as f64,
     })).map_err(|e| format!("设置尺寸失败: {}", e))?;
 
-    let mut config = load_widget_config_from_file();
-    config.widget_width = w;
-    config.widget_height = h;
-    save_widget_config_to_file(&config)?;
+    let displays = displays_from_monitors(window.available_monitors().unwrap_or_default());
+    let config_key = config_key_from_displays(&displays);
+    if config_key.is_empty() {
+        update_widget_config(|config| {
+            config.widget_width = w;
+            config.widget_height = h;
+        });
+    } else {
+        record_user_size(WindowKind::Widget, &config_key, w, h);
+    }
 
-    Ok(config)
+    Ok(load_widget_config_from_file())
 }
 
 #[tauri::command]
@@ -2874,6 +4032,9 @@ pub struct AppShelfConfig {
     pub is_open: bool,
     #[serde(default)]
     pub hide_header: bool,
+    /// 按「显示器组合 + 各屏逻辑分辨率」分别记住的位置/尺寸
+    #[serde(default)]
+    pub placements: HashMap<String, WindowPlacement>,
 }
 
 impl Default for AppShelfConfig {
@@ -2889,6 +4050,7 @@ impl Default for AppShelfConfig {
             always_on_top: false,
             is_open: true,
             hide_header: false,
+            placements: HashMap::new(),
         }
     }
 }
@@ -3047,6 +4209,12 @@ pub fn create_app_shelf_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
     let width = cfg.window_width.max(200) as f64;
     let height = cfg.window_height.max(140) as f64;
 
+    // 窗口构建过程中的初始定位事件不写入持久化配置
+    {
+        let state: tauri::State<AppState> = app.state();
+        extend_suppress_save(&state, 2500);
+    }
+
     let win = tauri::WebviewWindowBuilder::new(
         app,
         "app_shelf",
@@ -3064,11 +4232,14 @@ pub fn create_app_shelf_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
     .shadow(false)
     .build()
     .map_err(|e| format!("创建应用盒窗口失败: {}", e))?;
+    debug_log!("🧱 shelf window created, initial rect={:?} displays={:?}", window_logical_rect(&win), displays_from_monitors(win.available_monitors().unwrap_or_default()));
 
-    if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
-        let safe_x = if x > 10000 || x < -5000 { 100 } else { x };
-        let safe_y = if y > 10000 || y < -5000 { 100 } else { y };
-        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x: safe_x, y: safe_y }));
+    // 按当前显示器组合恢复应用盒的位置与尺寸
+    let displays = displays_from_monitors(win.available_monitors().unwrap_or_default());
+    let config_key = config_key_from_displays(&displays);
+    if let Some(placement) = resolve_placement(WindowKind::Shelf, &displays, &config_key, None) {
+        let applied = apply_placement(&win, WindowKind::Shelf, &placement, &displays);
+        debug_log!("🧱 shelf apply from create: applied={} placement={:?}", applied, placement);
     } else {
         let _ = win.center();
     }
@@ -3096,38 +4267,32 @@ pub fn create_app_shelf_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
 async fn toggle_app_shelf_window(app: tauri::AppHandle) -> Result<bool, String> {
     if let Some(window) = app.get_webview_window("app_shelf") {
         if window.is_visible().unwrap_or(false) {
-            // 关闭时销毁 WebView 释放内存，同时把位置/尺寸持久化以便下次重建
-            let pos = window.outer_position().ok();
-            let size = window.outer_size().ok();
-            let factor = window.scale_factor().unwrap_or(1.0);
-            let mut cfg = load_app_shelf_config_from_file();
-            if let Some(p) = pos {
-                cfg.window_x = Some(p.x);
-                cfg.window_y = Some(p.y);
+            // 关闭时销毁 WebView 释放内存，同时把位置/尺寸记到当前显示器组合的槽位里
+            let displays = displays_from_monitors(window.available_monitors().unwrap_or_default());
+            let config_key = config_key_from_displays(&displays);
+            if !displays.is_empty() && !config_key.is_empty() {
+                record_user_placement(&window, WindowKind::Shelf, &displays, &config_key);
             }
-            if let Some(s) = size {
-                cfg.window_width = ((s.width as f64) / factor).round() as u32;
-                cfg.window_height = ((s.height as f64) / factor).round() as u32;
-            }
-            cfg.is_open = false;
-            let _ = save_app_shelf_config_to_file(&cfg);
+            update_shelf_config(|cfg| {
+                cfg.is_open = false;
+            });
             let _ = window.close();
             return Ok(false);
         } else {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
-            let mut cfg = load_app_shelf_config_from_file();
-            cfg.is_open = true;
-            let _ = save_app_shelf_config_to_file(&cfg);
+            update_shelf_config(|cfg| {
+                cfg.is_open = true;
+            });
             return Ok(true);
         }
     }
 
     create_app_shelf_window(&app)?;
-    let mut cfg = load_app_shelf_config_from_file();
-    cfg.is_open = true;
-    let _ = save_app_shelf_config_to_file(&cfg);
+    update_shelf_config(|cfg| {
+        cfg.is_open = true;
+    });
     Ok(true)
 }
 
@@ -3356,3 +4521,94 @@ fn set_app_shelf_hide_header(hide: bool) -> Result<bool, String> {
     Ok(hide)
 }
 
+
+#[cfg(test)]
+mod verification_code_tests {
+    use super::extract_verification_code;
+
+    fn extract(title: &str, message: &str) -> Option<String> {
+        extract_verification_code(title, message)
+    }
+
+    #[test]
+    fn extracts_common_chinese_sms_codes() {
+        assert_eq!(
+            extract("短信", "【支付宝】验证码：483920，5分钟内有效。请勿泄露。"),
+            Some("483920".to_string())
+        );
+        assert_eq!(
+            extract("短信", "您的验证码是 123456，请勿向他人泄露。"),
+            Some("123456".to_string())
+        );
+        assert_eq!(extract("登录", "【xx】您的登录校验码为 1234"), Some("1234".to_string()));
+        assert_eq!(
+            extract("验证码", "887766"),
+            Some("887766".to_string())
+        );
+        assert_eq!(
+            extract("短信", "验证码 123 456"),
+            Some("123456".to_string())
+        );
+        assert_eq!(
+            extract("短信", "验证码：１２３４５６"),
+            Some("123456".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_english_codes() {
+        assert_eq!(
+            extract("SMS", "Your verification code is 654321."),
+            Some("654321".to_string())
+        );
+        assert_eq!(extract("Login", "Your OTP: 778899"), Some("778899".to_string()));
+        assert_eq!(
+            extract("SMS", "123456 is your verification code"),
+            Some("123456".to_string())
+        );
+        assert_eq!(
+            extract("Security", "Your security code: 4321"),
+            Some("4321".to_string())
+        );
+    }
+
+    #[test]
+    fn skips_non_code_numbers_near_keyword() {
+        assert_eq!(
+            extract("短信", "您尾号1234的账户登录验证码为567890，5分钟内有效"),
+            Some("567890".to_string())
+        );
+        assert_eq!(
+            extract("短信", "验证码通知：您尾号1234的账户发生一笔支出"),
+            None
+        );
+        assert_eq!(extract("短信", "验证码已发送至13800138000"), None);
+        assert_eq!(
+            extract("短信", "验证码已过期，活动时间2026年，全场满1000减100"),
+            None
+        );
+        assert_eq!(
+            extract("短信", "验证码：123456，活动期间消费1000元可参与抽奖"),
+            Some("123456".to_string())
+        );
+        assert_eq!(
+            extract("短信", "客服电话400-123-4567，您的验证码是5678"),
+            Some("5678".to_string())
+        );
+        assert_eq!(
+            extract("短信", "您的验证码：1234.56"),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_messages_without_verification_context() {
+        assert_eq!(extract("群聊", "明天上午10点开会，地点3楼302"), None);
+        assert_eq!(extract("促销", "Use code 123456 for 20% off"), None);
+        assert_eq!(extract("验证码", "尚未生成，请稍后再试"), None);
+        assert_eq!(
+            extract("短信", "点击 https://example.com/verify?code=123456 完成验证"),
+            None
+        );
+    }
+}

@@ -544,6 +544,34 @@
             border-radius: 2px;
         }
 
+        .widget-toast {
+            position: absolute;
+            left: 50%;
+            top: 46px;
+            z-index: 30;
+            transform: translate(-50%, -6px);
+            opacity: 0;
+            pointer-events: none;
+            max-width: calc(100% - 32px);
+            padding: 6px 12px;
+            border-radius: 999px;
+            background: rgba(17, 24, 39, 0.92);
+            color: #f9fafb;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.35;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+            transition: opacity 0.2s ease, transform 0.2s ease;
+        }
+
+        .widget-toast.show {
+            opacity: 1;
+            transform: translate(-50%, 0);
+        }
+
         .widget-empty {
             flex: 1;
             display: flex;
@@ -1125,6 +1153,8 @@
                     <button class="glass-step-btn" style="width:100%; text-align:center;" onclick="resetGlassToDefaults(event)">↺ 恢复当前风格默认值</button>
                 </div>
             </div>
+
+            <div id="widgetToast" class="widget-toast" aria-live="polite"></div>
 
             <div id="widgetMessageList" class="widget-body" onmousedown="onWidgetMouseDown(event)">
                 <div class="widget-empty" onmousedown="onWidgetMouseDown(event)">
@@ -1797,6 +1827,20 @@
             }
         });
 
+        let widgetToastTimer = null;
+
+        function showWidgetToast(text) {
+            const toast = document.getElementById('widgetToast');
+            if (!toast) return;
+            toast.textContent = text;
+            toast.classList.add('show');
+            if (widgetToastTimer) clearTimeout(widgetToastTimer);
+            widgetToastTimer = setTimeout(() => {
+                toast.classList.remove('show');
+                widgetToastTimer = null;
+            }, 2400);
+        }
+
         function copyNotificationText(id, event) {
             if (event) event.stopPropagation();
             const notif = notifications.find(n => n.id === id);
@@ -2230,6 +2274,15 @@
                         await listen('gotify-message', (event) => {
                             if (event.payload) {
                                 addNotification(event.payload);
+                            }
+                        });
+
+                        // 1.1 验证码已自动复制到剪贴板
+                        await listen('verification-code-copied', (event) => {
+                            const code = event && event.payload && event.payload.code;
+                            if (code) {
+                                const label = (typeof t === 'function') ? t('codeCopiedToast') : '已自动复制验证码';
+                                showWidgetToast(`📋 ${label} ${code}`);
                             }
                         });
 
